@@ -30,10 +30,17 @@ experiment directory).
      motor cell is selected the paste starts there, otherwise rows are added.
    * **New empty row** then type into cells.
    * **Update selected from live** - overwrite a row with the readbacks.
-3. Select a row and press **Move to selected**. All `.VAL` fields are written
-   at once with no confirmation. If some motor cannot be moved (disconnected,
-   no write access, value outside soft limits) the others still move and a
-   popup lists what was skipped.
+3. Select a row and press **Move to selected** (no confirmation). By default
+   motors move **sequentially**: one at a time, in column order (left to right);
+   the next is commanded only when the previous reports done (`DMOV`). This
+   avoids current spikes that can trip breakers on stages sharing a supply
+   (issue #1). Motors already at their target are not commanded. While a
+   sequence runs the button becomes **Abort** (stops further puts; a motor
+   already moving finishes). If a motor is still moving after 60 s the
+   sequence stops there. Set the table's **Move** box to *All at once* to
+   command every motor simultaneously. If some motor cannot be moved
+   (disconnected, no write access, outside soft limits) it is skipped and a
+   popup lists it.
 
 Cell colours are live on every row: **green** when the motor's readback is at
 that cell's value (within tolerance), **yellow** while moving toward it,
@@ -108,8 +115,10 @@ backend in use is shown in the status bar at startup.
    "id": "3f2a9c1b7d4e",
    "aliases": ["Sample X", null],
    "tolerance": null,
+   "move_mode": "sequential",
    "presets": [{"name": "Pos A", "values": [1.0, null], "note": "", "saved": "2026-11-02 10:12:00"}]}]}
 ```
 
+`move_mode` is `sequential` (default, also when the key is missing) or `parallel`.
 `id` is a stable identifier used to remember each table's window position.
 `null` in `values` means "no value for this motor" (skipped on move); `null` in `aliases` means "show the PV name".

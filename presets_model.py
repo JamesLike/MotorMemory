@@ -9,6 +9,7 @@ File layout (version 1)::
          "motors": ["MFX:DG1:MMS:01", "MFX:DG1:MMS:02"],
          "aliases": ["Sample X", null],
          "tolerance": null,
+         "move_mode": "sequential",
          "presets": [
             {"name": "Pos A", "values": [1.0, 2.5], "note": "", "saved": "..."}
          ]}
@@ -31,6 +32,7 @@ import typing
 import uuid
 
 DEFAULT_FILE = os.path.expanduser("~/.motormemory/presets.json")
+MOVE_MODES = ("sequential", "parallel")
 Number = typing.Optional[float]
 
 
@@ -78,10 +80,13 @@ class Table:
         tolerance: Number = None,
         aliases: typing.Optional[list[typing.Optional[str]]] = None,
         uid: typing.Optional[str] = None,
+        move_mode: str = "sequential",
     ):
         self.name = name
         # Stable id used to remember window layout across renames
         self.uid: str = uid or uuid.uuid4().hex[:12]
+        # "sequential" (default, one motor at a time) or "parallel" (all at once)
+        self.move_mode: str = move_mode if move_mode in MOVE_MODES else "sequential"
         self.motors: list[str] = list(motors or [])
         self.presets: list[Preset] = list(presets or [])
         self.tolerance: Number = tolerance  # None => use each motor's RDBD
@@ -164,6 +169,7 @@ class Table:
             "motors": self.motors,
             "aliases": self.aliases,
             "tolerance": self.tolerance,
+            "move_mode": self.move_mode,
             "presets": [p.to_dict() for p in self.presets],
         }
 
@@ -176,6 +182,7 @@ class Table:
             _num(d.get("tolerance")),
             [(None if a in (None, "") else str(a)) for a in d.get("aliases", [])],
             str(d["id"]) if d.get("id") else None,
+            str(d.get("move_mode") or "sequential"),
         )
 
 

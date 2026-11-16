@@ -95,6 +95,13 @@ def main():
     live = tw.table.item(LIVE_ROW, FIRST_MOTOR_COL).text()
     check(live != "" and live != "disconnected", f"LIVE cell shows readback ({live})")
 
+    # start from a known state (the sim IOC keeps positions between runs)
+    for m in tw.motors:
+        m.move(0.0)
+    end = time.time() + 15
+    while time.time() < end and not all(m.readback is not None and abs(m.readback) < 1e-6 and not m.moving for m in tw.motors):
+        spin(app, 0.05)
+
     # capture current (monkeypatch input dialog)
     table_widget.QInputDialog.getText = staticmethod(lambda *a, **k: ("Home", True))
     tw._on_capture()
@@ -147,44 +154,143 @@ def main():
     posa_cols = [tw.table.item(2, FIRST_MOTOR_COL + i).background() for i in range(3)]
     check(all(b.style() == C_NONE.style() for b in posa_cols), "row away from live position is uncoloured")
 
-    # move to PosA: no confirmation dialog; any warning popup would be a failure
+    def wait_idle(timeout=20.0):
+        end = time.time() + timeout
+        while time.time() < end and tw.move_busy:
+            spin(app, 0.05)
+        spin(app, 0.3)
+        return not tw.move_busy
+
+    def find_post(substr, timeout=5.0, after=0):
+        end = time.time() + timeout
+        while time.time() < end:
+            hits = [g for g in posts[after:] if g[0] != "__login__" and substr in g[0]]
+            if hits:
+                return hits[-1]
+            spin(app, 0.05)
+        return None
+
+    # --- sequential move (default) to PosA: one motor at a time, column order
+    check(tw.model.move_mode == "sequential" and tw.mode_combo.currentData() == "sequential", "default move mode is sequential")
     warned = []
     QMessageBox.warning = staticmethod(lambda *a, **k: warned.append(a))
     tw.table.clearSelection()
     tw.table.selectRow(2)
+    p0 = len(posts)
     tw._on_move()
+    check(tw.move_busy and "Abort" in tw.btn_restore.text(), "button becomes Abort during a sequence")
+    tw._on_move_menu()  # second request in the same table is refused
+    check(tw._pending_move is not None and tw._pending_move["preset"] == "PosA", "second move in same table refused")
+    max_simul, first_moving = 0, []
+    end = time.time() + 20
+    while time.time() < end and tw.move_busy:
+        spin(app, 0.02)
+        moving = [i for i, m in enumerate(tw.motors) if m.moving]
+        max_simul = max(max_simul, len(moving))
+        for i in moving:
+            if i not in first_moving:
+                first_moving.append(i)
     spin(app, 0.3)
-    check(any(m.moving for m in tw.motors), "motors moving after move (no confirm)")
     check(not warned, "no warning when all motors move")
-    spin(app, 2.5)
+    check(max_simul == 1, f"never more than one motor moving at once (max {max_simul})")
+    check(first_moving == [0, 1, 2], f"motors started in column order {first_moving}")
     rb = [m.readback for m in tw.motors]
-    check(
-        all(abs(a - b) < 0.01 for a, b in zip(rb, [1.5, -2.0, 0.5])),
-        f"motors reached PosA targets {rb}",
-    )
+    check(all(abs(a - b) < 0.01 for a, b in zip(rb, [1.5, -2.0, 0.5])), f"motors reached PosA targets {rb}")
     cols = [tw.table.item(2, FIRST_MOTOR_COL + i).background().color().name() for i in range(3)]
     check(all(c == C_OK.name() for c in cols), f"PosA cells now green {cols}")
-    got = wait_posts(nposts + 1)
-    mv = [g for g in got if "\u2192 'PosA'" in g[0]]
+    mv = find_post("\u2192 'PosA'", after=p0)
     check(
-        len(mv) == 1 and "at target" in mv[0][1] and "0.000" in mv[0][1] and "1.500" in mv[0][1] and "Skipped" not in mv[0][1],
-        f"move posted after settle with from/target/final ({mv[0][0] if mv else None})",
+        mv is not None and "at target" in mv[1] and "0.000" in mv[1] and "1.500" in mv[1]
+        and "sequential" in mv[1] and "Started" in mv[1] and "Skipped" not in mv[1],
+        "sequential move posted once with mode, times, from/target/final",
     )
-    nposts = len(got)
     home_cols = [tw.table.item(1, FIRST_MOTOR_COL + i).background() for i in range(3)]
     check(all(b.style() == C_NONE.style() for b in home_cols), "Home row no longer green")
 
-    # out-of-limits value -> warning, other motors still move
+    # --- opt-out: All at once
+    tw.mode_combo.setCurrentIndex(1)
+    check(tw.model.move_mode == "parallel", "mode combo sets parallel")
+    tw.table.clearSelection()
+    tw.table.selectRow(1)  # Home (0, 0, 0)
+    p0 = len(posts)
+    tw._on_move()
+    spin(app, 0.3)
+    check(sum(m.moving for m in tw.motors) >= 2, "All at once moves motors simultaneously")
+    check(wait_idle(), "parallel move finishes")
+    mv = find_post("\u2192 'Home'", after=p0)
+    check(mv is not None and "all at once" in mv[1], "parallel move post says all at once")
+    tw.mode_combo.setCurrentIndex(0)
+
+    # --- motors already at target get no put
+    puts = []
+    for m in tw.motors:
+        orig = m.move
+        m.move = (lambda t, m=m, orig=orig: (puts.append(m.base), orig(t))[1])
+    tw.model.add_preset("Mix", [0.0, 1.0, 0.0])
+    tw._rebuild()
+    tw.table.clearSelection()
+    tw.table.selectRow(len(tw.model.presets))
+    p0 = len(posts)
+    tw._on_move()
+    check(wait_idle(), "Mix move finishes")
+    check(puts == ["SIM:MMS:02"], f"only the motor off target was commanded {puts}")
+    mv = find_post("\u2192 'Mix'", after=p0)
+    check(mv is not None and mv[1].count("at target (not moved)") == 2, "post marks motors already at target")
+
+    # --- abort mid-sequence: remaining motors are not commanded
+    puts.clear()
+    tw.table.clearSelection()
+    tw.table.selectRow(2)  # PosA
+    p0 = len(posts)
+    tw._on_move()
+    end = time.time() + 5
+    while time.time() < end and not tw.motors[0].moving:
+        spin(app, 0.02)
+    tw._on_move()  # button is Abort now
+    check(not tw.move_busy, "abort ends the sequence")
+    spin(app, 1.5)
+    check(puts == ["SIM:MMS:01"], f"after abort only the first motor was commanded {puts}")
+    check(abs(tw.motors[1].readback - 1.0) < 0.01 and abs(tw.motors[2].readback) < 0.01, "aborted motors did not move")
+    mv = find_post("\u2192 'PosA'", after=p0)
+    check(mv is not None and "Aborted by user after 1 of 3" in mv[1], "abort recorded in eLog post")
+
+    # --- timeout: sequence stops at the slow motor
+    tw.MOVE_TIMEOUT = 1.0
+    tw.model.add_preset("Far", [8.0, 5.0, 5.0])
+    tw._rebuild()
+    tw.table.clearSelection()
+    tw.table.selectRow(len(tw.model.presets))
+    puts.clear()
+    warned.clear()
+    p0 = len(posts)
+    tw._on_move()
+    check(wait_idle(8), "timed-out sequence ends")
+    check(puts == ["SIM:MMS:01"], f"motors after the timed-out one not commanded {puts}")
+    check(len(warned) == 1 and "still moving" in warned[0][2], "popup on sequence timeout")
+    mv = find_post("\u2192 'Far'", after=p0)
+    check(mv is not None and "Sequence stopped" in mv[1], "timeout recorded in eLog post")
+    tw.MOVE_TIMEOUT = 60.0
+    for m in tw.motors:
+        m.move = type(m).move.__get__(m)
+    # park again and remove helper presets
+    for m in tw.motors:
+        m.move(0.0)
+    spin(app, 5.0)
+    del tw.model.presets[-2:]
+    tw._rebuild()
+
+    # --- out-of-limits value -> warning, other motors still move
+    warned.clear()
     tw.model.presets[2].values[0] = 500.0
     tw._rebuild()
     tw.table.selectRow(3)
+    p0 = len(posts)
     tw._on_move()
     spin(app, 0.3)
     check(len(warned) == 1 and "soft limits" in warned[0][2], "warning popup for skipped motor")
-    got = wait_posts(nposts + 1)
-    mv = [g for g in got if "\u2192 'Pasted'" in g[0]]
-    check(len(mv) == 1 and "Skipped" in mv[0][1] and "soft limits" in mv[0][1], "move post lists skipped motors")
-    nposts = len(got)
+    check(wait_idle(), "move with skipped motor finishes")
+    mv = find_post("\u2192 'Pasted'", after=p0)
+    check(mv is not None and "Skipped" in mv[1] and "soft limits" in mv[1], "move post lists skipped motors")
 
     # rename a column
     table_widget.QInputDialog.getText = staticmethod(lambda *a, **k: ("Sample X", True))
@@ -200,9 +306,13 @@ def main():
     check(
         store2.tables[0].motors == ["SIM:MMS:01", "SIM:MMS:02", "SIM:MMS:03"]
         and [p.name for p in store2.tables[0].presets] == ["Home", "PosA", "Pasted"]
-        and store2.tables[0].aliases == ["Sample X", None, None],
-        "reloaded file matches (incl. alias)",
+        and store2.tables[0].aliases == ["Sample X", None, None]
+        and store2.tables[0].move_mode == "sequential",
+        "reloaded file matches (incl. alias, move mode)",
     )
+    from presets_model import Table as _T
+    check(_T.from_dict({"name": "old", "motors": ["A"]}).move_mode == "sequential", "old file without move_mode loads as sequential")
+    check(_T.from_dict({"name": "p", "motors": [], "move_mode": "parallel"}).move_mode == "parallel", "parallel mode round-trips")
 
     # remove motor column
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)

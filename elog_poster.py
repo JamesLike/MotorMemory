@@ -167,21 +167,34 @@ def format_move(
     rows: list[dict],
     skipped: list[str],
     settled: bool,
+    mode: str = "parallel",
+    note: str = "",
 ) -> tuple[str, str]:
     """
-    rows: dicts with keys label, pv, frm, target, final, ok (bool|None).
+    rows: dicts with keys label, pv, frm, target, final, ok (bool|None) and
+    optionally status (overrides the derived text), start, end (time strings).
     Returns (title, html).
     """
     title = f"MotorMemory: {table} \u2192 '{preset}'"
-    body = [f"<p><b>{_esc(title)}</b> &mdash; {_stamp()}</p>"]
+    mode_txt = "sequential (one motor at a time, column order)" if mode == "sequential" else "all at once"
+    body = [f"<p><b>{_esc(title)}</b> &mdash; {_stamp()}<br>Move mode: {_esc(mode_txt)}</p>"]
+    with_times = any(r.get("start") for r in rows)
     trows = []
     for r in rows:
-        status = "at target" if r.get("ok") else ("not settled" if r.get("ok") is None else "OFF target")
-        trows.append([r["label"], r["pv"], r["frm"], r["target"], r["final"], status])
-    body.append(_table(["Motor", "PV", "From", "Target", "Final", ""], trows))
+        status = r.get("status") or (
+            "at target" if r.get("ok") else ("not settled" if r.get("ok") is None else "OFF target")
+        )
+        row = [r["label"], r["pv"], r["frm"], r["target"], r["final"], status]
+        if with_times:
+            row += [r.get("start", ""), r.get("end", "")]
+        trows.append(row)
+    headers = ["Motor", "PV", "From", "Target", "Final", ""] + (["Started", "Finished"] if with_times else [])
+    body.append(_table(headers, trows))
+    if note:
+        body.append(f"<p><b>{_esc(note)}</b></p>")
     if skipped:
         body.append("<p>Skipped:<br>" + "<br>".join(_esc(s) for s in skipped) + "</p>")
-    if not settled:
+    if not settled and not note:
         body.append("<p><i>Posted before all motors finished moving (timeout).</i></p>")
     return title, "".join(body)
 

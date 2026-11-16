@@ -14,6 +14,7 @@ from PyQt5.QtGui import QBrush, QColor, QFont, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QComboBox,
     QDoubleSpinBox,
     QHBoxLayout,
     QHeaderView,
@@ -78,7 +79,10 @@ class TableWidget(QWidget):
         self.motors: list[Motor] = []
         # column index -> target of an in-flight move (for the yellow highlight)
         self._move_targets: dict[int, float] = {}
-        self._pending_move: typing.Optional[dict] = None  # for the eLog post after settle
+        self._pending_move: typing.Optional[dict] = None  # in-flight move (sequence state + eLog data)
+        self._move_timer = QTimer(self)
+        self._move_timer.setSingleShot(True)
+        self._move_timer.timeout.connect(self._check_move_settled)
         self._building = False
 
         self._build_ui()
@@ -115,6 +119,19 @@ class TableWidget(QWidget):
         self.tol_spin.setValue(self.model.tolerance or 0.0)
         self.tol_spin.valueChanged.connect(self._on_tol_changed)
         bar.addWidget(self.tol_spin)
+        bar.addSpacing(20)
+        bar.addWidget(QLabel("Move:"))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Sequential", "sequential")
+        self.mode_combo.addItem("All at once", "parallel")
+        self.mode_combo.setToolTip(
+            "Sequential (default): one motor at a time, left to right; the next starts when the\n"
+            "previous reports done (DMOV). Avoids current spikes / breaker trips on stages sharing a supply.\n"
+            "All at once: every motor is commanded simultaneously."
+        )
+        self.mode_combo.setCurrentIndex(0 if self.model.move_mode == "sequential" else 1)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        bar.addWidget(self.mode_combo)
         lay.addLayout(bar)
 
         # --- table
@@ -163,7 +180,7 @@ class TableWidget(QWidget):
         btns.addStretch(1)
         self.btn_restore = QPushButton("Move to selected  ▶")
         self.btn_restore.setStyleSheet("font-weight: bold;")
-        self.btn_restore.setToolTip("Move every motor to the selected preset immediately")
+        self.btn_restore.setToolTip("Move the motors to the selected preset (sequentially unless the table is set to All at once)")
         self.btn_restore.clicked.connect(self._on_move)
         btns.addWidget(self.btn_restore)
         lay.addLayout(btns)
@@ -251,6 +268,9 @@ class TableWidget(QWidget):
         self.changed.emit()
 
     def shutdown(self) -> None:
+        self._move_timer.stop()
+        if self._pending_move is not None:
+            self._pending_move["queue"] = []
         for m in self.motors:
             m.disconnect()
 
@@ -274,6 +294,10 @@ class TableWidget(QWidget):
             return
         if not moving:
             self._move_targets.pop(self._motor_col(m), None)
+        elif self._pending_move is not None:
+            for r in self._pending_move["rows"]:
+                if r["motor"] is m and "t_start" in r:
+                    r["seen_moving"] = True
         self._update_live_cell(m)
         self._recolour_column(m)
         if not moving:
@@ -658,6 +682,14 @@ class TableWidget(QWidget):
         self._recolour_all()
         self.changed.emit()
 
+    def _on_mode_changed(self, _index: int) -> None:
+        old = self.model.move_mode
+        self.model.move_mode = self.mode_combo.currentData()
+        if self.model.move_mode != old:
+            self.edit.emit("move mode", old, self.model.move_mode)
+            self.status.emit(f"Move mode: {self.mode_combo.currentText()}")
+        self.changed.emit()
+
     def _on_header_double_clicked(self, col: int) -> None:
         self._rename_motor(col)
 
@@ -704,7 +736,7 @@ class TableWidget(QWidget):
         menu = QMenu(self)
         if item is not None and item.row() != LIVE_ROW:
             idx = item.row() - 1
-            menu.addAction("Move to this preset", self._on_move)
+            menu.addAction("Move to this preset", self._on_move_menu)
             menu.addAction("Update from live", self._on_update_selected)
             menu.addSeparator()
             menu.addAction("Duplicate row", lambda: self._duplicate(idx))
@@ -732,16 +764,35 @@ class TableWidget(QWidget):
         self.status.emit("Table copied to clipboard")
 
     # ================================================================ move
+    MOVE_TIMEOUT = 60.0  # s: per motor (sequential) or whole move (parallel)
+    START_GRACE = 2.0  # s: wait this long for DMOV to drop before deciding a motor did not move
+
+    @property
+    def move_busy(self) -> bool:
+        return self._pending_move is not None
+
+    def _on_move_menu(self) -> None:
+        if self.move_busy:
+            self.status.emit("A move is already in progress in this table (use Abort first)")
+            return
+        self._on_move()
+
     def _on_move(self) -> None:
+        if self.move_busy:
+            self._abort_move()
+            return
         idxs = self._selected_preset_indices()
         if len(idxs) != 1:
             self.status.emit("Select exactly one preset row to move to")
             return
         idx = idxs[0]
         p = self.model.presets[idx]
+        mode = self.model.move_mode
+        tol = self._tol()
 
         moves: list[tuple[Motor, float]] = []
         skipped: list[str] = []
+        already: list[tuple[Motor, float]] = []
         for m, target in zip(self.motors, p.values):
             if target is None:
                 continue  # empty cell: nothing to do, not worth a warning
@@ -752,59 +803,162 @@ class TableWidget(QWidget):
                 skipped.append(f"{label}: no write access")
             elif not m.in_limits(target):
                 skipped.append(f"{label}: {m.fmt(target)} outside soft limits {m.fmt(m.llm)}..{m.fmt(m.hlm)}")
+            elif mode == "sequential" and not m.moving and m.at_target(target, tol):
+                already.append((m, target))  # no put needed
             else:
                 moves.append((m, target))
 
-        n = 0
-        commanded = []
-        for m, target in moves:
-            frm = m.readback
-            if m.move(target):
-                n += 1
-                self._move_targets[self._motor_col(m)] = target
-                commanded.append({"motor": m, "frm": frm, "target": target})
-            else:
-                skipped.append(f"{self._label(m)}: put to {m.base}.VAL failed")
-        self.status.emit(f"Moving to '{p.name}': {n} motor(s) commanded")
+        self._pending_move = {
+            "preset": p.name,
+            "mode": mode,
+            "rows": [
+                {"motor": m, "frm": m.readback, "target": t, "status": "at target (not moved)"} for m, t in already
+            ],
+            "queue": list(moves),
+            "current": None,
+            "skipped": list(skipped),
+            "t0": time.time(),
+            "note": "",
+        }
+
+        if mode == "parallel":
+            n = 0
+            for m, target in moves:
+                if self._command(m, target) is not None:
+                    n += 1
+            self._pending_move["queue"] = []
+            self.status.emit(f"Moving to '{p.name}' (all at once): {n} motor(s) commanded")
+        else:
+            self._start_next()
+        self._set_move_button(self.move_busy)
         self._recolour_all()
-        if commanded or skipped:
-            self._pending_move = {"preset": p.name, "rows": commanded, "skipped": list(skipped), "t0": time.time()}
-            # Motors already at target never toggle DMOV; also acts as timeout poll.
-            QTimer.singleShot(700, self._check_move_settled)
-        # A motor already at its target never toggles DMOV; recheck shortly.
+        if self.move_busy:
+            self._move_timer.start(700)
         QTimer.singleShot(500, self._recolour_all)
 
         if skipped:
             QMessageBox.warning(
                 self,
-                "Some motors were not moved",
-                f"Moving to '{p.name}': {n} motor(s) commanded.\n\nSkipped:\n  " + "\n  ".join(skipped),
+                "Some motors will not be moved",
+                f"Moving to '{p.name}'.\n\nSkipped:\n  " + "\n  ".join(skipped),
             )
 
-    MOVE_TIMEOUT = 60.0
+    def _command(self, m: Motor, target: float) -> typing.Optional[dict]:
+        """Put one motor's .VAL; record it in the pending move. Returns the row or None."""
+        pm = self._pending_move
+        row = {"motor": m, "frm": m.readback, "target": target, "start": time.strftime("%H:%M:%S"),
+               "t_start": time.time()}
+        if m.move(target):
+            self._move_targets[self._motor_col(m)] = target
+            pm["rows"].append(row)
+            return row
+        pm["skipped"].append(f"{self._label(m)}: put to {m.base}.VAL failed")
+        return None
 
-    def _check_move_settled(self) -> None:
-        """Post the pending move to the eLog once every commanded motor stopped."""
+    def _start_next(self) -> None:
+        """Sequential mode: command the next motor in the queue, or finish."""
         pm = self._pending_move
         if pm is None:
             return
-        age = time.time() - pm["t0"]
-        if age < 0.5:
-            QTimer.singleShot(600, self._check_move_settled)
+        while pm["queue"]:
+            m, target = pm["queue"].pop(0)
+            if m not in self.motors or not m.connected:
+                pm["skipped"].append(f"{getattr(m, 'base', '?')}: disconnected before its turn")
+                continue
+            row = self._command(m, target)
+            if row is None:
+                continue
+            pm["current"] = row
+            done = len(pm["rows"])
+            total = done + len(pm["queue"])
+            self.status.emit(f"Moving to '{pm['preset']}': {done}/{total} ({self._label(m)})")
             return
-        still = [r for r in pm["rows"] if r["motor"].connected and r["motor"].moving]
+        pm["current"] = None
+        self._finish_move()
+
+    def _check_move_settled(self) -> None:
+        """Advance a sequential move / detect the end of a parallel move."""
+        pm = self._pending_move
+        if pm is None:
+            return
+        now = time.time()
+        if pm["mode"] == "sequential":
+            cur = pm["current"]
+            if cur is None:
+                self._start_next()
+                return
+            m = cur["motor"]
+            age = now - cur["t_start"]
+            # Only treat the motor as finished once it was seen moving, or it is
+            # already at target, or DMOV never dropped within the grace period.
+            started = cur.get("seen_moving") or m.at_target(cur["target"], self._tol()) or age > self.START_GRACE
+            if age < 0.5 or (not m.moving and not started):
+                self._move_timer.start(300)
+                return
+            if m.connected and m.moving:
+                if age < self.MOVE_TIMEOUT:
+                    self._move_timer.start(1000)
+                    return
+                # Timed out: stop the sequence here, do not command the rest.
+                cur["end"] = ""
+                remaining = [self._label(mm) for mm, _ in pm["queue"]]
+                pm["note"] = f"Sequence stopped: {self._label(m)} still moving after {self.MOVE_TIMEOUT:.0f} s"
+                if remaining:
+                    pm["note"] += "; not moved: " + ", ".join(remaining)
+                pm["queue"] = []
+                pm["current"] = None
+                self._finish_move()
+                QMessageBox.warning(self, "Move sequence stopped", pm["note"])
+                return
+            cur["end"] = time.strftime("%H:%M:%S")
+            pm["current"] = None
+            self._start_next()
+            return
+
+        # parallel
+        age = now - pm["t0"]
+        if age < 0.5:
+            self._move_timer.start(600)
+            return
+        still = [r for r in pm["rows"] if "t_start" in r and r["motor"].connected and r["motor"].moving]
         if still and age < self.MOVE_TIMEOUT:
-            QTimer.singleShot(1000, self._check_move_settled)
+            self._move_timer.start(1000)
+            return
+        if still:
+            pm["note"] = f"Posted before all motors finished moving ({self.MOVE_TIMEOUT:.0f} s timeout)"
+        self._finish_move()
+
+    def _abort_move(self) -> None:
+        pm = self._pending_move
+        if pm is None:
+            return
+        done = len([r for r in pm["rows"] if "t_start" in r])
+        total = done + len(pm["queue"])
+        not_moved = [self._label(m) for m, _ in pm["queue"]]
+        pm["queue"] = []
+        pm["note"] = f"Aborted by user after {done} of {total} motor(s) commanded"
+        if not_moved:
+            pm["note"] += "; not moved: " + ", ".join(not_moved)
+        if pm["current"] is not None:
+            pm["current"]["end"] = "(aborted while moving)"
+        pm["current"] = None
+        self.status.emit(pm["note"])
+        self._finish_move()
+
+    def _finish_move(self) -> None:
+        pm = self._pending_move
+        if pm is None:
             return
         self._pending_move = None
+        self._move_timer.stop()
+        self._set_move_button(False)
         tol = self._tol()
         rows = []
         for r in pm["rows"]:
             m = r["motor"]
-            if m.moving or not m.connected:
-                ok = None
-            else:
-                ok = m.at_target(r["target"], tol)
+            if m not in self.motors:
+                continue
+            ok = None if (m.moving or not m.connected) else m.at_target(r["target"], tol)
             rows.append(
                 {
                     "label": self._label(m),
@@ -813,10 +967,32 @@ class TableWidget(QWidget):
                     "target": m.fmt(r["target"]),
                     "final": m.fmt(m.readback) if m.connected else "disconnected",
                     "ok": ok,
+                    "status": r.get("status"),
+                    "start": r.get("start", ""),
+                    "end": r.get("end", ""),
                 }
             )
-        title, body = format_move(self.model.name, pm["preset"], rows, pm["skipped"], not still)
+        settled = not any(r["ok"] is None and not r["status"] for r in rows)
+        if not pm["note"]:
+            self.status.emit(f"Move to '{pm['preset']}' finished")
+        title, body = format_move(
+            self.model.name, pm["preset"], rows, pm["skipped"], settled, mode=pm["mode"], note=pm["note"]
+        )
         self.movePost.emit(title, body)
+        self._recolour_all()
+
+    def _set_move_button(self, busy: bool) -> None:
+        if busy:
+            self.btn_restore.setText("Abort move  \u25a0")
+            self.btn_restore.setStyleSheet("font-weight: bold; color: darkred;")
+            self.btn_restore.setToolTip("Stop commanding further motors (a motor already moving finishes its move)")
+        else:
+            self.btn_restore.setText("Move to selected  \u25b6")
+            self.btn_restore.setStyleSheet("font-weight: bold;")
+            self.btn_restore.setToolTip(
+                "Move the motors to the selected preset (sequentially unless the table is set to All at once)"
+            )
+        self.mode_combo.setEnabled(not busy)
 
 
 def _is_number(s: typing.Optional[str]) -> bool:

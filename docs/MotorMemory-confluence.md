@@ -6,7 +6,7 @@ Source code: https://github.com/JamesLike/MotorMemory
 
 Typical uses: sample/holder positions on an x,y,z stage, alignment-screen in/out positions, detector stand positions, "beam-on-YAG" vs "beam-on-sample" configurations.
 
-> **Note:** MotorMemory moves motors immediately when you press *Move to selected*; there is no confirmation dialog. Soft limits are respected (out-of-limit values are skipped and reported), but it does not check for collisions. Use the same care as with any motor move.
+> **Note:** MotorMemory moves motors immediately when you press *Move to selected*; there is no confirmation dialog. By default motors move **one at a time** (see *Move mode*). Soft limits are respected (out-of-limit values are skipped and reported), but it does not check for collisions. Use the same care as with any motor move.
 
 ---
 
@@ -47,6 +47,7 @@ git clone git@github.com:JamesLike/MotorMemory.git
 - **Table** – row 0 is the pinned **LIVE** row (current readback of every motor). Rows below are presets.
 - **Buttons** – *Capture current*, *Update selected from live*, *Paste values*, *New empty row*, *Delete row(s)*, and **Move to selected**.
 - **Tolerance** – per-table settle tolerance (see *Colours*).
+- **Move** – per-table move mode: *Sequential* (default) or *All at once* (see *Step 3*).
 - **Post to eLog** checkbox – log moves and preset changes to the experiment eLog (see below).
 
 Everything **autosaves** to the presets file about half a second after each edit. *Save now* (Ctrl+S) and *Reload from disk* are in the toolbar.
@@ -119,7 +120,24 @@ Delete/Backspace removes the selected rows (after a confirmation).
 1. Click a row to select it.
 2. Press **Move to selected ▶** (or right-click → *Move to this preset*).
 
-All motors in that row are commanded at once by writing their `.VAL` fields. There is no confirmation dialog. Only the button and the menu entry start a move; double-clicking or pressing Enter on a row does not.
+There is no confirmation dialog. Only the button and the menu entry start a move; double-clicking or pressing Enter on a row does not.
+
+### Move mode
+
+Each table has a **Move** setting in its top bar:
+
+| Mode | Behaviour |
+|---|---|
+| **Sequential** (default) | Motors move **one at a time, in column order** (left to right). The next motor is commanded only after the previous one reports done (`DMOV=1`). To change the order, move the columns (right-click a header → *Move left / right*). Motors already at their target (within tolerance) are not commanded. |
+| **All at once** | Every motor's `.VAL` is written at the same moment. Faster, but only use it when the motors do **not** share a power supply. |
+
+Why sequential is the default: stages that share a power supply (e.g. on one Beckhoff rail) can draw more current than available when they all start together, which trips breakers. This is the likely cause of an XLJ fault at MFX ([issue #1](https://github.com/JamesLike/MotorMemory/issues/1)). Only motors in the same table are sequenced: starting moves in two tables at once runs them in parallel, so keep stages that share a supply in one table.
+
+While a sequence runs:
+- The button becomes **Abort move ■**. Abort stops commanding further motors; a motor that is already moving finishes its move (no `.STOP` is sent).
+- The status bar shows progress, e.g. `Moving to 'Sample A': 2/3 (Sample Y)`.
+- Another move in the same table is refused until the sequence ends or is aborted.
+- If a motor is still moving after **60 s**, the sequence **stops there** (the remaining motors are not commanded) and a popup says so.
 
 A motor is **skipped** (the others still move) if:
 
@@ -161,7 +179,7 @@ What gets posted:
 
 | Event | When | Content |
 |---|---|---|
-| **Move to selected** | Once every commanded motor has stopped (or after 60 s) | Title `MotorMemory: <table> → '<preset>'`; a table with motor, PV, from, target, final readback and *at target* / *OFF target* / *not settled*; skipped motors with the reason |
+| **Move to selected** | Once the move has finished (sequence complete, aborted, or timed out) | Title `MotorMemory: <table> → '<preset>'`; the move mode; a table with motor, PV, from, target, final readback, *at target* / *OFF target* / *at target (not moved)*, and start/finish times; skipped motors with the reason; a note if the sequence was aborted or stopped on a timeout |
 | Capture current, Update from live, paste of new rows, duplicate / delete rows, add / remove motor columns, create / rename / delete tables | Immediately | The affected preset(s) and values (old → new for updates) |
 | Typed or pasted edits of values, preset names, notes, column names, tolerance | Grouped: one post per table once nothing has changed for 5 s | A list of *what / old / new* |
 
@@ -190,12 +208,13 @@ The file is plain JSON and can be edited or version-controlled:
    "id": "3f2a9c1b7d4e",
    "aliases": ["Sample X", null],
    "tolerance": null,
+   "move_mode": "sequential",
    "presets": [
      {"name": "Sample A", "values": [1.25, -0.4], "note": "", "saved": "2026-11-02 10:12:00"}
    ]}]}
 ```
 
-`id` is a stable identifier used to remember the table's window position. `null` in `values` = no value for that motor; `null` in `aliases` = show the PV name; `"tolerance": null` = use RDBD.
+`id` is a stable identifier used to remember the table's window position. `null` in `values` = no value for that motor; `null` in `aliases` = show the PV name; `"tolerance": null` = use RDBD; `move_mode` is `sequential` (default, also if missing) or `parallel`.
 
 ---
 
@@ -212,6 +231,8 @@ The file is plain JSON and can be edited or version-controlled:
 | A table has disappeared | It was hidden with its × button while docked: toolbar **Tables ▾** → tick it, or *Show all*. If a floating table is off-screen (e.g. monitor unplugged), press **Tile all** to bring everything back into the main window. |
 | "Post to eLog" is greyed out | The PCDS `elog` package is not importable in this environment (it is in pcds conda). Hover the checkbox for the reason. |
 | eLog post FAILED in status bar | See the terminal for the full error. `web.cfg login failed ... 401` → the password in `~/.web.cfg` is wrong/expired. `no usable eLog credentials` → no `~/.web.cfg` and no Kerberos ticket: run `kinit` or create the file. "hutch unknown" → start with `--hutch MFX` or add a motor first. |
+| Move stops part-way with "Move sequence stopped" | A motor was still moving after 60 s (slow or stuck axis). The motors after it were not commanded. Check that motor, then move to the preset again (motors already at target are skipped). |
+| Move button says "Abort move" | A sequence is still running in this table. Wait, or press it to stop commanding further motors. |
 | Lost edits | Everything autosaves within ~0.5 s; check the window title for which file is in use. |
 
 Errors are also printed to the terminal MotorMemory was started from.
